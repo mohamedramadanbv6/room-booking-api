@@ -1,0 +1,192 @@
+name: pipeline
+
+# Trigger map (this is the whole "when does it run" story):
+#   push to main      -> build + test, then deploy staging (once deploys are switched on)
+#   pull request      -> build + test only (no deploy)
+#   tag v*            -> build + test, then deploy production behind the approval gate
+#   manual run        -> build + test, then deploy production behind the approval gate
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+# The workflow only needs to read the repo. Nothing here writes to GitHub.
+permissions:
+  contents: read
+
+# Two runs on the same branch queue instead of racing each other.
+concurrency:
+  group: pipeline-${{ github.ref }}
+  cancel-in-progress: false
+
+# ---------------------------------------------------------------------------
+# Paths in this repository. Nothing else in the file depends on project names.
+#
+# Deploys stay switched off until you set the repository variable
+# RENDER_DEPLOY_ENABLED to true and add the Render deploy hook secrets.
+# Until then the deploy jobs are skipped and a push to main still goes green.
+# See "The pipeline" in README.md.
+env:
+  DOTNET_VERSION: "10.0.x"
+  API_PROJECT: "src/RoomBooking.Api/RoomBooking.Api.csproj"
+  TEST_PROJECT: "tests/RoomBooking.Api.Tests/RoomBooking.Api.Tests.csproj"
+# ---------------------------------------------------------------------------
+
+jobs:
+  # -------------------------------------------------------------------------
+  # JOB 1: build and test, keep the published API as an artifact.
+  # -------------------------------------------------------------------------
+  build-test:
+    name: Build and test
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out the commit
+        uses: actions/checkout@v4
+
+      - name: Note the commit under test
+        run: |
+          {
+            echo "### Pipeline"
+            echo ""
+            echo "- Commit: \`$GITHUB_SHA\`"
+            echo "- Ref: \`$GITHUB_REF\`"
+            echo "- Trigger: \`${{ github.event_name }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Install .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+
+      - name: Restore API
+        run: dotnet restore "$API_PROJECT"
+
+      - name: Build API
+        # -warnaserror: a warning stops the build, on purpose. See Part 2.
+        run: dotnet build "$API_PROJECT" -c Release --no-restore -warnaserror
+
+      - name: Test API
+        # Skips politely if you have no test project yet, instead of failing.
+        run: |
+          if [ -f "$TEST_PROJECT" ]; then
+            dotnet test "$TEST_PROJECT" -c Release \
+              --logger "trx;LogFileName=api-tests.trx" \
+              --results-directory TestResults
+          else
+            echo "No test project at $TEST_PROJECT - skipping."
+            echo "Create one (see the tutorial, step 3) to turn this on."
+          fi
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: api-test-results
+          path: TestResults
+          if-no-files-found: ignore
+
+      - name: Publish API
+        run: dotnet publish "$API_PROJECT" -c Release --no-build -o artifacts/api
+
+      - name: Upload API artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: api-publish
+          path: artifacts/api
+          retention-days: 7
+
+  # -------------------------------------------------------------------------
+  # JOB 2: staging. Automatic, every merge to main, once deploys are switched on.
+  # -------------------------------------------------------------------------
+  deploy-staging:
+    name: Deploy staging
+    needs: build-test
+    if: |
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/main' &&
+      vars.RENDER_DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+
+    environment:
+      name: staging
+      url: https://roombooking-api-staging.onrender.com
+
+    steps:
+      - name: Trigger staging API deploy
+        env:
+          HOOK: ${{ secrets.RENDER_STAGING_API_HOOK }}
+        run: |
+          set -euo pipefail
+          echo "Deploying $GITHUB_SHA to the staging API"
+          curl -sS -f -X POST "${HOOK}&ref=${GITHUB_SHA}"
+          echo
+
+      - name: Wait until staging serves this commit
+        env:
+          API_URL: https://roombooking-api-staging.onrender.com
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 40); do
+            live=$(curl -sS --max-time 90 "$API_URL/version" | jq -r '.commit' || true)
+            if [ "$live" = "$GITHUB_SHA" ]; then
+              echo "Staging API is serving $live"
+              exit 0
+            fi
+            echo "attempt $i: serving ${live:-nothing yet}"
+            sleep 20
+          done
+          echo "Gave up waiting. The build may still be running - check the"
+          echo "Deploys page of the service in Render before assuming failure."
+          exit 1
+
+  # -------------------------------------------------------------------------
+  # JOB 3: production. Tag or manual run only, and it stops for approval
+  # because the job is attached to the 'production' environment.
+  # -------------------------------------------------------------------------
+  deploy-production:
+    name: Deploy production
+    needs: [build-test, deploy-staging]
+    # always() keeps this job alive when deploy-staging was skipped (a tag push
+    # skips it, and a skipped dependency would otherwise skip this job too).
+    if: |
+      always() &&
+      needs.build-test.result == 'success' &&
+      (needs.deploy-staging.result == 'success' || needs.deploy-staging.result == 'skipped') &&
+      vars.RENDER_DEPLOY_ENABLED == 'true' &&
+      (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+
+    environment:
+      name: production
+      url: https://roombooking-api.onrender.com
+
+    steps:
+      - name: Trigger production API deploy
+        env:
+          HOOK: ${{ secrets.RENDER_PROD_API_HOOK }}
+        run: |
+          set -euo pipefail
+          echo "Deploying $GITHUB_SHA to the production API"
+          curl -sS -f -X POST "${HOOK}&ref=${GITHUB_SHA}"
+          echo
+
+      - name: Wait until production serves this commit
+        env:
+          API_URL: https://roombooking-api.onrender.com
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 40); do
+            live=$(curl -sS --max-time 90 "$API_URL/version" | jq -r '.commit' || true)
+            if [ "$live" = "$GITHUB_SHA" ]; then
+              echo "Production API is serving $live"
+              exit 0
+            fi
+            echo "attempt $i: serving ${live:-nothing yet}"
+            sleep 20
+          done
+          echo "Gave up waiting. Check the Render Deploys page before rolling back."
+          exit 1
