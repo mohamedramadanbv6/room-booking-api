@@ -1,0 +1,73 @@
+<Project>
+
+  <!--
+    Directory.Build.props is picked up automatically by MSBuild for every
+    project in this folder and below. It is the one place to set the rules
+    that apply to the whole solution, so nobody has to remember them per
+    project and nobody can quietly opt out.
+
+    This is the "make it fail the build" half of the standard. The other half
+    is .editorconfig, which sets the per-rule severities.
+  -->
+
+  <PropertyGroup>
+    <!-- Nullable reference types on. Every "possible null" is a compile-time
+         warning, and warnings are errors below. This one setting removes a
+         whole class of production bug. -->
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+
+    <!-- Run the .NET SDK code-quality analyzers at the recommended level. -->
+    <EnableNETAnalyzers>true</EnableNETAnalyzers>
+    <AnalysisLevel>latest-recommended</AnalysisLevel>
+
+    <!-- Style rules (IDE0001, IDE0161, ...) normally only run in the IDE.
+         This makes the build honour them too, so the same rule applies on
+         your machine and on the build agent. -->
+    <EnforceCodeStyleInBuild>true</EnforceCodeStyleInBuild>
+
+    <!-- The important line: a warning is a build failure. -->
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <CodeAnalysisTreatWarningsAsErrors>true</CodeAnalysisTreatWarningsAsErrors>
+
+    <!-- Deterministic, path-independent builds. Nice for reproducible output. -->
+    <Deterministic>true</Deterministic>
+
+    <!-- IDE0005 (unnecessary using) only runs during a build when a documentation
+         file is produced (dotnet/roslyn#41640). Turning the file on keeps the rule
+         working with EnforceCodeStyleInBuild. CS1591 is silenced so members are not
+         forced to carry XML comments just to keep the build green. -->
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+  </PropertyGroup>
+
+  <!--
+    Optional: StyleCop adds layout rules (member order, spacing, one statement
+    per line). Uncomment to add it, then let NuGet pick the version:
+        dotnet add package StyleCop.Analyzers
+    or uncomment and replace VERSION with the number NuGet shows.
+
+    <ItemGroup Condition="!$(MSBuildProjectName.EndsWith('.Tests'))">
+      <PackageReference Include="StyleCop.Analyzers" Version="VERSION" PrivateAssets="all" />
+    </ItemGroup>
+  -->
+
+  <!--
+    Test projects are exempt from warnings-as-errors. Test code is allowed to be
+    blunt: magic numbers, long methods, duplicated setup. Making it strict
+    teaches people to fight the tests instead of writing them.
+  -->
+  <PropertyGroup Condition="$(MSBuildProjectName.EndsWith('.Tests'))">
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <EnforceCodeStyleInBuild>false</EnforceCodeStyleInBuild>
+    <!-- TreatWarningsAsErrors alone does not cover analyzer diagnostics: they are
+         governed by CodeAnalysisTreatWarningsAsErrors, which has to be relaxed too,
+         or CAxxxx rules keep failing the test build. -->
+    <CodeAnalysisTreatWarningsAsErrors>false</CodeAnalysisTreatWarningsAsErrors>
+    <!-- Underscored test names (CreateBooking_WhenOverlapping_IsRejected) are the
+         convention here and CA1707 exists to stop them in public API names. -->
+    <NoWarn>$(NoWarn);CA1707</NoWarn>
+  </PropertyGroup>
+
+</Project>
