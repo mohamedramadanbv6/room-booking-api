@@ -1,0 +1,11 @@
+**/bin
+**/obj
+**/TestResults
+**/artifacts
+.git
+.github
+tests
+*.db
+*.db-shm
+*.db-wal
+README.md
