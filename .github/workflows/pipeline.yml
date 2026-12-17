@@ -2,15 +2,20 @@ name: pipeline
 
 # Trigger map (this is the whole "when does it run" story):
 #   pull request        -> build, test the use cases, test the API, build the Angular client
-#   push to main        -> the same, then deploy staging (once deploys are switched on)
+#                          (no deploy, whichever branch the pull request is against)
+#   push to develop     -> the same, then deploy testing (once deploys are switched on)
+#   push to main        -> the same, then deploy staging
 #   tag v*              -> the same, then deploy production behind the approval gate
-#   manual run          -> the same as a tag
+#   manual run          -> the same as a tag, but production only runs when the
+#                          commit is on main (guard-production-ref below)
 on:
   push:
-    branches: [main]
+    branches: [main, develop]
     tags: ["v*"]
   pull_request:
-    branches: [main]
+    # A pull request is tested whatever it is opened against: develop is where
+    # work lands first, main is the staging branch, and both get the same gate.
+    branches: [main, develop]
   workflow_dispatch:
 
 # The workflow only needs to read the repo. Nothing here writes to GitHub.
@@ -26,13 +31,14 @@ concurrency:
 # Everything below that is specific to this repository is in this block.
 #
 # Deploys stay switched off until you set the repository variable
-# RENDER_DEPLOY_ENABLED to true and add the four Render deploy hook secrets.
-# Until then the deploy jobs are skipped and a push to main still goes green,
-# instead of failing on a secret that does not exist yet.
+# RENDER_DEPLOY_ENABLED to true and add the six Render deploy hook secrets
+# (two per environment). Until then the deploy jobs are skipped and a push still
+# goes green, instead of failing on a secret that does not exist yet.
 #
-# The four URLs are only used to prove that a deploy actually went live: the
+# The six URLs are only used to prove that a deploy actually went live: the
 # pipeline asks the service which commit it is running and waits for the answer
-# to be the commit it just pushed. Change them to the URLs Render shows you.
+# to be the commit it just pushed. They also come from the service names in
+# render.yaml, so if Render renames a service, change the line here.
 # ---------------------------------------------------------------------------
 env:
   DOTNET_VERSION: "10.0.x"
@@ -41,6 +47,8 @@ env:
   APPLICATION_TESTS: "tests/RoomBooking.Application.Tests/RoomBooking.Application.Tests.csproj"
   API_TESTS: "tests/RoomBooking.Api.Tests/RoomBooking.Api.Tests.csproj"
   API_PROJECT: "src/RoomBooking.Api/RoomBooking.Api.csproj"
+  API_TESTING_URL: "https://roombooking-api-testing.onrender.com"
+  WEB_TESTING_URL: "https://roombooking-web-testing.onrender.com"
   API_STAGING_URL: "https://roombooking-api-staging.onrender.com"
   WEB_STAGING_URL: "https://roombooking-web-staging.onrender.com"
   API_PRODUCTION_URL: "https://roombooking-api-production.onrender.com"
@@ -132,7 +140,83 @@ jobs:
         run: npm run build
 
   # -------------------------------------------------------------------------
-  # JOB 2: staging. Automatic, every merge to main, once deploys are switched on.
+  # JOB 2: testing. Automatic, every merge to develop, once deploys are on.
+  # This is the environment where the branch is actually running end to end
+  # before anyone asks staging to take it.
+  # -------------------------------------------------------------------------
+  deploy-testing:
+    name: Deploy testing
+    needs: build-test
+    if: |
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/develop' &&
+      vars.RENDER_DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+
+    environment:
+      name: testing
+      url: ${{ env.WEB_TESTING_URL }}
+
+    steps:
+      - name: Trigger the testing API deploy
+        env:
+          HOOK: ${{ secrets.RENDER_TESTING_API_HOOK }}
+        run: |
+          set -euo pipefail
+          echo "Deploying $GITHUB_SHA to the testing API"
+          curl -sS -f -X POST "${HOOK}&ref=${GITHUB_SHA}"
+          echo
+
+      - name: Trigger the testing client deploy
+        env:
+          HOOK: ${{ secrets.RENDER_TESTING_WEB_HOOK }}
+        run: |
+          set -euo pipefail
+          echo "Deploying $GITHUB_SHA to the testing client"
+          curl -sS -f -X POST "${HOOK}&ref=${GITHUB_SHA}"
+          echo
+
+      - name: Wait until the testing API serves this commit
+        env:
+          API_URL: ${{ env.API_TESTING_URL }}
+        run: |
+          set -euo pipefail
+          # A free instance that went to sleep takes about a minute to wake up,
+          # so each request is allowed 90 seconds and the loop 40 tries.
+          for i in $(seq 1 40); do
+            live=$(curl -sS --max-time 90 "$API_URL/version" | jq -r '.commit' || true)
+            if [ "$live" = "$GITHUB_SHA" ]; then
+              echo "Testing API is serving $live"
+              exit 0
+            fi
+            echo "attempt $i: serving ${live:-nothing yet}"
+            sleep 20
+          done
+          echo "Gave up waiting. The build may still be running - check the"
+          echo "Deploys page of the service in Render before assuming failure."
+          exit 1
+
+      - name: Wait until the testing client serves this commit
+        env:
+          WEB_URL: ${{ env.WEB_TESTING_URL }}
+        run: |
+          set -euo pipefail
+          # version.json is written at build time from RENDER_GIT_COMMIT, so the
+          # client can prove which commit it was built from just like the API.
+          for i in $(seq 1 40); do
+            live=$(curl -sS --max-time 30 "$WEB_URL/version.json" | jq -r '.commit' || true)
+            if [ "$live" = "$GITHUB_SHA" ]; then
+              echo "Testing client is serving $live"
+              exit 0
+            fi
+            echo "attempt $i: serving ${live:-nothing yet}"
+            sleep 15
+          done
+          echo "Gave up waiting. Check the Deploys page of the static site."
+          exit 1
+
+  # -------------------------------------------------------------------------
+  # JOB 3: staging. Automatic, every merge to main, once deploys are on.
   # -------------------------------------------------------------------------
   deploy-staging:
     name: Deploy staging
@@ -145,7 +229,7 @@ jobs:
 
     environment:
       name: staging
-      url: https://roombooking-web-staging.onrender.com
+      url: ${{ env.WEB_STAGING_URL }}
 
     steps:
       - name: Trigger the staging API deploy
@@ -168,7 +252,7 @@ jobs:
 
       - name: Wait until the staging API serves this commit
         env:
-          API_URL: https://roombooking-api-staging.onrender.com
+          API_URL: ${{ env.API_STAGING_URL }}
         run: |
           set -euo pipefail
           # A free instance that went to sleep takes about a minute to wake up,
@@ -188,7 +272,7 @@ jobs:
 
       - name: Wait until the staging client serves this commit
         env:
-          WEB_URL: https://roombooking-web-staging.onrender.com
+          WEB_URL: ${{ env.WEB_STAGING_URL }}
         run: |
           set -euo pipefail
           # version.json is written at build time from RENDER_GIT_COMMIT, so the
@@ -206,25 +290,76 @@ jobs:
           exit 1
 
   # -------------------------------------------------------------------------
-  # JOB 3: production. Tag or manual run only, and it stops for approval
-  # because the job is attached to the 'production' environment.
+  # JOB 4: production ref guard. Production must never ship anything that is not
+  # on main. A manual run can be started from any branch and github.ref then
+  # points at that branch, so the trigger condition alone cannot tell main from
+  # develop; a tag points at refs/tags/v... for the same reason. This job proves
+  # the commit is on main, and the deploy job below will not start unless it is.
+  # -------------------------------------------------------------------------
+  guard-production-ref:
+    name: Verify production commit is on main
+    if: |
+      vars.RENDER_DEPLOY_ENABLED == 'true' &&
+      (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    outputs:
+      allowed: ${{ steps.check.outputs.allowed }}
+    steps:
+      - name: Check out the full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check that the commit is on main
+        id: check
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          # Production only takes a commit that is already on main, which is
+          # what staging ran. Anything else is refused here instead of relying
+          # on whoever starts the run to pick the right branch.
+          if git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main; then
+            echo "allowed=true" >> "$GITHUB_OUTPUT"
+            echo "Commit $GITHUB_SHA is on main - production may deploy it."
+          else
+            echo "allowed=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "### Production deploy skipped"
+              echo ""
+              echo "Commit \`$GITHUB_SHA\` (\`$GITHUB_REF\`) is not on \`main\`, so production was not touched."
+              echo "Production only deploys a commit that is on main."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "Commit $GITHUB_SHA is not on main - production stays untouched."
+          fi
+
+  # -------------------------------------------------------------------------
+  # JOB 5: production. Tag or manual run only, it must pass the ref guard above,
+  # and it stops for approval because the job is attached to the 'production'
+  # environment.
   # -------------------------------------------------------------------------
   deploy-production:
     name: Deploy production
-    needs: [build-test, deploy-staging]
-    # always() keeps this job alive when deploy-staging was skipped (a tag push
-    # skips it, and a skipped dependency would otherwise skip this job too).
+    needs: [build-test, deploy-testing, deploy-staging, guard-production-ref]
+    # always() keeps this job alive when the other deploy jobs were skipped (a
+    # tag push skips both, and a skipped dependency would otherwise skip this
+    # job too).
+    #
+    # The guard lines are what make a manual run from another branch a no-op for
+    # production: without the guard's allowed output this job never starts.
     if: |
       always() &&
       needs.build-test.result == 'success' &&
+      (needs.deploy-testing.result == 'success' || needs.deploy-testing.result == 'skipped') &&
       (needs.deploy-staging.result == 'success' || needs.deploy-staging.result == 'skipped') &&
+      needs.guard-production-ref.result == 'success' &&
+      needs.guard-production-ref.outputs.allowed == 'true' &&
       vars.RENDER_DEPLOY_ENABLED == 'true' &&
       (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
 
     environment:
       name: production
-      url: https://roombooking-web-production.onrender.com
+      url: ${{ env.WEB_PRODUCTION_URL }}
 
     steps:
       - name: Trigger the production API deploy
@@ -247,7 +382,7 @@ jobs:
 
       - name: Wait until the production API serves this commit
         env:
-          API_URL: https://roombooking-api-production.onrender.com
+          API_URL: ${{ env.API_PRODUCTION_URL }}
         run: |
           set -euo pipefail
           for i in $(seq 1 40); do
@@ -264,7 +399,7 @@ jobs:
 
       - name: Wait until the production client serves this commit
         env:
-          WEB_URL: https://roombooking-web-production.onrender.com
+          WEB_URL: ${{ env.WEB_PRODUCTION_URL }}
         run: |
           set -euo pipefail
           for i in $(seq 1 40); do

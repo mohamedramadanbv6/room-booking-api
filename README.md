@@ -6,8 +6,9 @@ answer when two bookings try to take the same room at the same time.
 The backend is a .NET 10 API split into the four Clean Architecture layers
 (Domain, Application, Infrastructure, Api) with Entity Framework Core and SQLite.
 The frontend is an Angular client that calls it. Both are deployed to Render's
-free tier by GitHub Actions, with a staging environment on every merge and a
-production environment behind a manual approval.
+free tier by GitHub Actions, with three environments: testing on every merge to
+`develop`, staging on every merge to `main`, and production behind a manual
+approval.
 
 It exists to be read as much as run: the interesting parts are the layering and
 why it is drawn that way, the overlap rule, the way times are handled, and the
@@ -25,8 +26,8 @@ Arabic step-by-step guide for the Render part: [RENDER-GUIDE-AR.md](RENDER-GUIDE
 | Frontend | none | Angular client in `web/`: rooms, add room, book a slot, bookings, cancel |
 | Tests | 24 (HTTP, in-memory server) | the same 24, unchanged, plus 8 use-case tests that need no server (32 on the backend) and 4 client tests |
 | Pipeline | build, test, deploy the API | build, test both suites, build the client, deploy API and client, verify both are live |
-| Environments | staging and production API | staging and production, each with an API (Docker) and a client (static site) |
-| Render setup | click through the dashboard | `render.yaml` Blueprint: four services declared in the repository |
+| Environments | staging and production API | testing, staging and production, each with an API (Docker) and a client (static site) |
+| Render setup | click through the dashboard | `render.yaml` Blueprint: six services declared in the repository |
 | API address in the client | n/a | `config.js` written at build time, so one build works against any environment |
 
 ## Try it locally
@@ -243,9 +244,9 @@ and the code switches to `WithOrigins`.
 
 **The client reads its API address at run time.** `web/scripts/write-config.mjs`
 writes `public/config.js` before the build, from `API_BASE_URL`. One build of the
-client can therefore point at staging or production without being rebuilt by
-hand, and the same script writes `version.json` from `RENDER_GIT_COMMIT` so a
-deployment can be verified the same way the API is.
+client can therefore point at testing, staging or production without being
+rebuilt by hand, and the same script writes `version.json` from
+`RENDER_GIT_COMMIT` so a deployment can be verified the same way the API is.
 
 **SQLite with `EnsureCreated`, not migrations.** The point of this repository is
 that `dotnet run` works on a clean machine with nothing installed. Migrations
@@ -273,52 +274,94 @@ so.
 fine for a portfolio piece and wrong for an office, and the fix is an
 authorization policy on the write endpoints, not a middleware someone drops in.
 
+## The branch model
+
+Three branches, three environments, one direction:
+
+| Branch | What lands there | Environment it deploys |
+| --- | --- | --- |
+| `develop` | merged work, the first stop for every feature | testing |
+| `main` | work that has already run in testing | staging |
+| tag `v*` on `main` | a release you decided to ship | production, after approval |
+
+A pull request is built and tested wherever it is opened, and deploys nothing.
+Merging is the only thing that moves code between environments: `develop` into
+`main` is the promotion from testing to staging, and a tag is the promotion from
+staging to production.
+
+### Why a testing environment exists
+
+Testing answers one question before staging has to hold the code: does the merged
+branch work as a deployment? It is the first place the code runs in the shape it
+will ship in, with the same Dockerfile, the same static build, the same deploy
+hook and the same `/version` check, at a URL you can click. Staging then stays a
+rehearsal of production instead of a queue of merges nobody has looked at.
+
+What belongs in testing: the latest `develop` running the whole product, an empty
+database, and the smoke checks after each deploy (create a room, book a slot, try
+the clash). What does not: anything whose data has to survive, a second copy of
+production's configuration, or a demo you would show someone. It is disposable by
+design, and its SQLite file is wiped on every deploy like every free Render
+service.
+
 ## The pipeline
 
 `.github/workflows/pipeline.yml` runs on every pull request, every push to
-`main`, every `v*` tag, and on demand:
+`develop` and `main`, every `v*` tag, and on demand:
 
-| Trigger | Build and test | Deploy staging | Deploy production |
-| --- | --- | --- | --- |
-| Pull request | yes | no | no |
-| Push to `main` | yes | yes, once deploys are on | no |
-| Tag `v*` | yes | no | yes, after approval |
-| Manual run | yes | no | yes, after approval |
+| Trigger | Build and test | Deploy testing | Deploy staging | Deploy production |
+| --- | --- | --- | --- | --- |
+| Pull request | yes | no | no | no |
+| Push to `develop` | yes | yes, once deploys are on | no | no |
+| Push to `main` | yes | no | yes, once deploys are on | no |
+| Tag `v*` | yes | no | no | yes, after approval, if the commit is on `main` |
+| Manual run | yes | no | no | only when the run is on `main`, after approval |
 
 Build and test restores, builds the whole solution with `-warnaserror`, runs both
 test suites, keeps the `.trx` results and the published API as artifacts, then
 installs Node, runs the client tests and builds the Angular client.
 
-A deploy job does four things: trigger the API deploy hook, trigger the client
-deploy hook, then wait until `https://.../version` reports the commit that was
-just pushed, and until `https://.../version.json` reports the same commit on the
-client. That last part is the difference between "the pipeline said it deployed"
-and "the thing serving traffic is the code I merged".
+Each of the three deploy jobs does the same four things: trigger the API deploy
+hook, trigger the client deploy hook, then wait until `https://.../version`
+reports the commit that was just pushed, and until `https://.../version.json`
+reports the same commit on the client. That last part is the difference between
+"the pipeline said it deployed" and "the thing serving traffic is the code I
+merged", and it is the same check in testing, staging and production.
 
 Production is a GitHub environment with required reviewers, so the job stops and
-waits for a person. `.github/workflows/rollback.yml` is manual: pick `staging` or
-`production`, paste a full commit SHA, and it redeploys both services from that
-commit and verifies them. Production still waits for approval.
+waits for a person. Before that, a guard job (`guard-production-ref`) proves the
+commit is on `main`: a manual run started from `develop` or from a feature
+branch skips production and writes the reason to the run summary, so picking the
+wrong branch by hand cannot ship a testing build. `.github/workflows/rollback.yml`
+is manual: pick `testing`, `staging` or `production`, paste a full commit SHA,
+and it redeploys both services of that environment from that commit and verifies
+them. Production still waits for approval, and its rollback takes only a commit
+that is on `main` (the same guard).
 
 **Deploys are switched off until you configure them.** Both workflows check the
 repository variable `RENDER_DEPLOY_ENABLED`. While it is unset, the deploy jobs
-are skipped and a push to `main` still builds and tests green, instead of failing
-on a missing secret. To turn deploys on:
+are skipped and a push still builds and tests green, instead of failing on a
+missing secret. To turn deploys on:
 
-1. Apply `render.yaml` as a Blueprint in Render. It creates four services: a
-   staging API, a staging client, a production API, a production client.
-2. Add repository secrets `RENDER_STAGING_API_HOOK`, `RENDER_STAGING_WEB_HOOK`,
-   `RENDER_PROD_API_HOOK`, `RENDER_PROD_WEB_HOOK` with the four deploy hook URLs.
+1. Apply `render.yaml` as a Blueprint in Render. It creates six services:
+   `roombooking-api-testing`, `roombooking-web-testing`,
+   `roombooking-api-staging`, `roombooking-web-staging`,
+   `roombooking-api-production`, `roombooking-web-production`.
+2. Add six repository secrets with the six deploy hook URLs:
+   `RENDER_TESTING_API_HOOK`, `RENDER_TESTING_WEB_HOOK`,
+   `RENDER_STAGING_API_HOOK`, `RENDER_STAGING_WEB_HOOK`,
+   `RENDER_PROD_API_HOOK`, `RENDER_PROD_WEB_HOOK`.
 3. Set the repository variable `RENDER_DEPLOY_ENABLED` to `true`.
 4. Add required reviewers to the `production` environment under Settings,
-   Environments.
+   Environments. `testing` and `staging` need no protection rules.
 
-The four hostnames in the workflow's `env:` block (`roombooking-api-staging` and
-friends) come from the service names in `render.yaml`. If Render renames a
-service because the name is taken, change them to match.
+The six hostnames in the `env:` block at the top of each workflow
+(`roombooking-api-testing` and friends) come from the service names in
+`render.yaml`. The deploy, rollback and verify steps read them from there, so a
+rename is one line per workflow.
 
 Why deploy hooks and not Render's own auto-deploy? Because then there would be two
-paths to production: a push to `main` would deploy through Render directly, and
+paths into every environment: a push would deploy through Render directly, and
 the pipeline would deploy again. With auto-deploy off, the pipeline is the only
 way in, it can be gated on tests, and it can verify the result.
 
@@ -332,9 +375,9 @@ The free tier is enough for this project, with three limits worth knowing:
 - The filesystem is ephemeral. The SQLite file is lost on every deploy, restart
   or wake-up, so the demo starts empty again. Real data needs a managed database.
 - Each workspace gets 750 free instance hours a month, shared by all its free web
-  services. Two API services running all month would use 1440, but they spin down
-  when idle, so in practice this is fine. If Render suspends your free services
-  near the end of a month, that is why.
+  services. Three API services running all month would use about 2190, but they
+  spin down when idle, so in practice this is fine. If Render suspends your free
+  services near the end of a month, that is why.
 
 The Arabic guide (`RENDER-GUIDE-AR.md`) walks through the dashboard click by
 click, with what each screen is for.
@@ -364,7 +407,7 @@ web/                             Angular 22 client
   src/app/config.ts              reads config.js
   scripts/write-config.mjs       writes config.js and version.json before a build
   public/config.js               where the API is, for local development
-render.yaml                      the four Render services
+render.yaml                      the six Render services
 .github/workflows/               pipeline and rollback
 Directory.Build.props            warnings are errors, analyzers on, for every project
 .editorconfig                    formatting and per-rule severities, shared with the IDE

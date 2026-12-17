@@ -1,10 +1,10 @@
 # دليل النشر على Render، خطوة بخطوة
 
 الملف ده بيغطي الجزء بتاع Render بس: من أكونت جديد لحد ما الـ API والفرونت يشتغلوا
-على النت، ومعاهم staging و production و rollback. الكود نفسه وشرح القرارات
-المعمارية موجودين في `README.md` بالإنجليزي.
+على النت، ومعاهم testing و staging و production و rollback. الكود نفسه وشرح
+القرارات المعمارية موجودين في `README.md` بالإنجليزي.
 
-الوقت المتوقع: من 45 لـ 60 دقيقة، معظمها استنى build.
+الوقت المتوقع: من 60 لـ 75 دقيقة، معظمها استنى build.
 
 ---
 
@@ -18,21 +18,50 @@
 2. **الفرونت** (Angular): ده مجرد ملفات HTML/JS/CSS. مفيش سيرفر، ومفيش عملية
    شغالة. Render بيحطها على CDN (سيرفرات توزيع سريعة) وبيسميها **Static Site**.
 
-يعني هنعمل **4 خدمات** على Render: API للـ staging، فرونت للـ staging، API
-للـ production، فرونت للـ production. الأربعة على الخطة المجانية، ومفيش كارت بنك
-في أي خطوة.
+يعني هنعمل **6 خدمات** على Render: API للـ testing، فرونت للـ testing، API
+للـ staging، فرونت للـ staging، API للـ production، فرونت للـ production. الستة
+على الخطة المجانية، ومفيش كارت بنك في أي خطوة.
 
 والنشر مش هتعمله بإيدك كل مرة. GitHub Actions هو اللي هيقول لـ Render "انشر
 الكوميت ده" عن طريق رابط سري اسمه **Deploy Hook**. إحنا بس بنظبط الروابط دي مرة
-واحدة.
+واحدة، وكل بيئة ليها رابطين: واحد للـ API وواحد للفرونت.
+
+---
+
+## ليه 3 بيئات؟ (testing و staging و production)
+
+خد فكرة سريعة عن الفرق بينهم، لأن ده اللي هيخلي الخطوات الجاية مفهومة:
+
+| البيئة | الكود بيوصلها إمتى | مين بيوافق |
+| --- | --- | --- |
+| **testing** | أول ما تعمل merge على فرع `develop` | محدش، أوتوماتيك |
+| **staging** | أول ما تعمل merge على فرع `main` | محدش، أوتوماتيك |
+| **production** | لما تعمل tag زي `v1.0.0` | إنت، من GitHub |
+
+يعني `develop` بيبقى "الشغل الجديد"، و`main` بيبقى "اللي اتجرب في testing"، والـ
+tag معناه "ده اللي هيطلع للناس". والـ pull request نفسه بيتبني ويتجرب ومش بينشر
+حاجة، أي فرع كان رايح عليه.
+
+**وليه testing أصلاً؟** عشان تبقى فيه بيئة واحدة تجاوب سؤال واحد قبل ما staging
+تشيل الشغل: "الفرع اللي اتعمل له merge شغال فعلاً كـ deploy؟" الكود في testing
+بيشتغل بنفس الشكل اللي هيطلع بيه بالظبط: نفس الـ Dockerfile، نفس build الفرونت،
+نفس الـ deploy hook، ونفس فحص `/version`، وعلى لينك حقيقي تقدر تفتحه بإيدك.
+وبكده staging تفضل "بروفة" للـ production، مش طابور merges محدش بص عليها.
+
+**اللي مكانه في testing:** آخر نسخة من `develop`، والمنتج كله شغال، وقاعدة بيانات
+فاضية، والفحوصات السريعة بعد كل deploy (اعمل room، اعمل booking، وجرب تحجز نفس
+الوقت وتشوف رسالة التعارض). **واللي مش مكانه:** أي بيانات محتاجة تفضل موجودة،
+ولا نسخة تانية من إعدادات production، ولا ديمو هتوريه لحد. البيئة دي مؤقتة
+بطبعها، وملف SQLite بيتمسح مع كل deploy زي أي خدمة مجانية على Render.
 
 ---
 
 ## قبل ما تبدأ، تأكد من 3 حاجات
 
-1. عندك أكونت GitHub، والكود الجديد ده اترفع على الريبو **على فرع `main`**.
+1. عندك أكونت GitHub، والكود الجديد ده اترفع على الريبو **على فرع `main`**،
+   وعندك كمان فرع **`develop`** (هتعمله في الخطوة 1 لو مش موجود).
    (Render بيقرأ `render.yaml` من الفرع اللي هتختاره، والـ pipeline بيشتغل على
-   `main`.)
+   `main` و `develop`.)
 2. الـ zip اتفك على جهازك، وفيه فولدر `web` وفولدر `src` وملف `render.yaml`.
 3. عندك متصفح ووقت. أول build بياخد من 5 لـ 10 دقايق، وده طبيعي.
 
@@ -56,6 +85,13 @@ git push origin main
 **إيه اللي بيحصل:** Render مش بيقرأ من جهازك، بيقرأ من GitHub. فلو الريبو مش
 متحدّث، Render هيعمل build لنسخة قديمة ومش هتلاقي `render.yaml` أصلاً.
 
+وبعد ما ترفع، اعمل فرع `develop` لو مش موجود، لأن ده اللي بينشر على testing:
+
+```bash
+git checkout -b develop
+git push origin develop
+```
+
 ---
 
 ## الخطوة 2: أكونت Render
@@ -74,10 +110,10 @@ git push origin main
 
 ---
 
-## الخطوة 3: اعمل الـ Blueprint (الخدمات الأربعة مرة واحدة)
+## الخطوة 3: اعمل الـ Blueprint (الخدمات الستة مرة واحدة)
 
-في ملف `render.yaml` إحنا كاتبين الخدمات الأربعة وإعداداتها. Render بيقرأ الملف
-ده ويعملهم كلهم في خطوة واحدة، بدل ما تعمل 4 خدمات بإيدك وتغلط في إعداد.
+في ملف `render.yaml` إحنا كاتبين الخدمات الستة وإعداداتها. Render بيقرأ الملف
+ده ويعملهم كلهم في خطوة واحدة، بدل ما تعمل 6 خدمات بإيدك وتغلط في إعداد.
 
 1. من الـ Dashboard دوس **New +** (فوق على اليمين).
 2. اختار **Blueprint**.
@@ -85,7 +121,9 @@ git push origin main
 4. لو مش لاقي الريبو: دوس **Configure account** وامنح Render صلاحية الوصول للريبو،
    وبعدين ارجع.
 5. حدد الفرع **main**، واسم الـ Blueprint سيبه زي ما هو.
-6. هتشوف شاشة فيها الأربعة خدمات وأسماؤهم:
+6. هتشوف شاشة فيها الستة خدمات وأسماؤهم:
+   - `roombooking-api-testing`
+   - `roombooking-web-testing`
    - `roombooking-api-staging`
    - `roombooking-web-staging`
    - `roombooking-api-production`
@@ -95,9 +133,11 @@ git push origin main
 **إيه اللي بيحصل دلوقتي:** Render بيبدأ يعمل أول deploy لكل خدمة، وده بياخد من 5
 لـ 10 دقايق. هتلاقي قدام كل خدمة علامة صفراء (In progress) وبعدها خضراء (Live).
 
-**إيه اللي هتشوفه لما تخلص:** 4 خدمات، كل واحدة ليها لينك زي:
+**إيه اللي هتشوفه لما تخلص:** 6 خدمات، كل واحدة ليها لينك زي:
 
 ```
+https://roombooking-api-testing.onrender.com
+https://roombooking-web-testing.onrender.com
 https://roombooking-api-staging.onrender.com
 https://roombooking-web-staging.onrender.com
 https://roombooking-api-production.onrender.com
@@ -105,27 +145,28 @@ https://roombooking-web-production.onrender.com
 ```
 
 > **مهم:** لو Render قال إن اسم خدمة محجوز، هيضيف عليه حروف، فاللينك هيبقى مختلف.
-> في الحالة دي افتح `.github/workflows/pipeline.yml` وغيّر الـ 4 روابط اللي فوق
-> في جزء `env:` للأسماء الحقيقية.
+> في الحالة دي افتح `.github/workflows/pipeline.yml` و`.github/workflows/rollback.yml`
+> وغيّر الـ 6 روابط في جزء `env:` في كل واحد فيهم للأسماء الحقيقية.
 
-**جرّب بنفسك دلوقتي:** افتح لينك الـ API وزوّد عليه `/health`:
+**جرّب بنفسك دلوقتي:** افتح لينك الـ API بتاع testing وزوّد عليه `/health`:
 
 ```
-https://roombooking-api-staging.onrender.com/health
+https://roombooking-api-testing.onrender.com/health
 ```
 
-لازم تشوف `{"status":"ok"}`. وافتح لينك الفرونت، لازم تلاقي الصفحة بتاعة Room
+لازم تشوف `{"status":"ok"}`. وافتح لينك فرونت testing، لازم تلاقي الصفحة بتاعة Room
 Booking وشغالة. لو الصفحة فتحت ولسه بتقول "No rooms yet"، ده طبيعي، قاعدة
 البيانات جديدة وفاضية.
 
 ---
 
-## الخطوة 4: هات الـ 4 Deploy Hooks
+## الخطوة 4: هات الـ 6 Deploy Hooks
 
 الـ **Deploy Hook** هو لينك سري، لما تبعته request بيقول لـ Render "انشر الخدمة
 دي من الكوميت الفلاني". ده اللي GitHub Actions هيستخدمه.
 
-هتكرر نفس الخطوات 4 مرات، مرة لكل خدمة:
+هتكرر نفس الخطوات 6 مرات، مرة لكل خدمة (testing و staging و production،
+وكل واحدة ليها API وفرونت):
 
 1. من الـ Dashboard، دوس على اسم الخدمة.
 2. من القائمة الشمال اختار **Settings**.
@@ -149,10 +190,12 @@ https://api.render.com/deploy/srv-xxxxxxxxxxxxx?key=yyyyyyyyyyyy
 1. افتح الريبو على GitHub.
 2. **Settings** (تاب في الريبو، مش في حسابك).
 3. من القائمة الشمال: **Secrets and variables** ثم **Actions**.
-4. دوس **New repository secret** وأضف الأربعة دول، واحد واحد:
+4. دوس **New repository secret** وأضف الستة دول، واحد واحد:
 
 | الاسم بالظبط | القيمة |
 | --- | --- |
+| `RENDER_TESTING_API_HOOK` | لينك Deploy Hook بتاع `roombooking-api-testing` |
+| `RENDER_TESTING_WEB_HOOK` | لينك Deploy Hook بتاع `roombooking-web-testing` |
 | `RENDER_STAGING_API_HOOK` | لينك Deploy Hook بتاع `roombooking-api-staging` |
 | `RENDER_STAGING_WEB_HOOK` | لينك Deploy Hook بتاع `roombooking-web-staging` |
 | `RENDER_PROD_API_HOOK` | لينك Deploy Hook بتاع `roombooking-api-production` |
@@ -197,42 +240,49 @@ https://api.render.com/deploy/srv-xxxxxxxxxxxxx?key=yyyyyyyyyyyy
 حد يوافق. ده اللي بيخلي "production" كلمة ليها معنى: مفيش كود بيوصل للمستخدمين
 من غير خطوة بشرية.
 
-> اعمل environment تاني اسمه `staging` بنفس الطريقة، بس **من غير** required
-> reviewers. لو مش موجود، GitHub بيعمله تلقائي أول مرة والـ staging بينشر لوحده،
-> وده اللي إحنا عايزينه.
+> اعمل environment تاني اسمه `staging` وتالت اسمه `testing` بنفس الطريقة، بس
+> **من غير** required reviewers. لو مش موجودين، GitHub بيعملهم تلقائي أول مرة
+> والنشر فيهم بيشتغل لوحده، وده اللي إحنا عايزينه.
 
 ---
 
-## الخطوة 8: أول نشر للـ staging
+## الخطوة 8: أول نشر (testing من develop، وبعدها staging من main)
 
 1. في الريبو، افتح تاب **Actions**.
-2. هتلاقي workflow اسمه **pipeline**، اختار **Run workflow** (يمين) → **Run
-   workflow** تاني للتأكيد. أو اعمل commit صغير واعمله push على `main`.
+2. اعمل push على `develop` (أو merge pull request عليه).
 3. دوس على الـ run اللي بدأ.
-4. هتلاقي 3 jobs: **Build and test**، **Deploy staging**، **Deploy production**.
+4. هتلاقي 4 jobs: **Build and test**، **Deploy testing**، **Deploy staging**،
+   **Deploy production**.
 
 **إيه اللي بيحصل جوه كل واحد:**
 
 - **Build and test**: يقرأ الكود، يبني الـ 4 مشاريع، يشغّل 32 اختبار، يبني
   Angular. لو أي حاجة فيهم فشلت، الـ run بيقف هنا ومفيش نشر خالص.
-- **Deploy staging**: يبعت request للـ deploy hook بتاع الـ API، ونفس الحاجة
-  للفرونت، وبعدين **يستنى**. مش بيكتفي إن Render قال "بدأت"، لأ بيسأل
-  `https://roombooking-api-staging.onrender.com/version` لحد ما الرد يقول إن
-  الكوميت اللي اتنشر هو نفسه اللي اتبنى. نفس الفكرة للفرونت بس من
-  `version.json`.
-- **Deploy production**: بيتخطى هنا، لأن ده push عادي مش tag.
+- **Deploy testing**: بيشتغل لما الـ push يبقى على `develop`. بيبعت request للـ
+  deploy hook بتاع API testing، ونفس الحاجة لفرونت testing، وبعدين **يستنى**.
+  مش بيكتفي إن Render قال "بدأت"، لأ بيسأل
+  `https://roombooking-api-testing.onrender.com/version` لحد ما الرد يقول إن
+  الكوميت اللي اتنشر هو نفسه اللي اتبنى. نفس الفكرة للفرونت بس من `version.json`.
+- **Deploy staging**: بيتخطى هنا، لأن ده مش push على `main`.
+- **Deploy production**: بيتخطى كمان، لأن ده push عادي مش tag.
 
-**علامة النجاح:** الـ 3 jobs خضراء، و`Deploy staging` مكتوب جنبه ✅.
+**علامة النجاح:** **Build and test** و **Deploy testing** خضراء، والاتنين التانيين
+مكتوب عليهم skipped.
 
-**إزاي تتأكد بإيدك:** افتح لينك الفرونت بتاع staging، اعمل room، واعمل booking،
-وجرب تعمل booking تاني في نفس الوقت. لازم تشوف رسالة حمراء بتقول إن الوقت محجوز.
-لو شوفت كده، يبقى الفرونت بيكلم الـ API فعلاً على النت، ومش على localhost.
+**إزاي تتأكد بإيدك:** افتح لينك فرونت testing، اعمل room، واعمل booking، وجرب تعمل
+booking تاني في نفس الوقت. لازم تشوف رسالة حمراء بتقول إن الوقت محجوز. لو شوفت
+كده، يبقى الفرونت بيكلم الـ API فعلاً على النت، ومش على localhost.
+
+**وبعدها staging:** اعمل pull request من `develop` لـ `main` واعمله merge. هتلاقي
+run جديد، المرة دي **Deploy staging** هو اللي بيشتغل و**Deploy testing** بيتخطى.
+افتح لينك فرونت staging وجرب نفس الفحوصات.
 
 ---
 
 ## الخطوة 9: production
 
 production بيتنشر بـ tag، مش بكل push. ده معناه إنك بتقرر إمتى الكود يطلع للناس.
+وقبل الـ tag، المفروض الكوميت يكون عدّى على staging (merge على `main`).
 
 ```bash
 git tag v1.0.0
@@ -254,7 +304,7 @@ git push origin v1.0.0
 
 1. **Actions** → من القائمة الشمال اختار **rollback**.
 2. **Run workflow**.
-3. `environment`: اختار `staging` أو `production`.
+3. `environment`: اختار `testing` أو `staging` أو `production`.
 4. `commit_sha`: الكوميت اللي عايز ترجع له (40 حرف، من صفحة commits في GitHub أو
    من `git log`).
 5. **Run workflow**. لو production، هتستنى موافقتك زي المرة اللي فاتت.
@@ -273,7 +323,8 @@ git push origin v1.0.0
   restart أو صحوة. يعني الـ demo بيرجع فاضي. البيانات الحقيقية محتاجة قاعدة بيانات
   مُدارة (مدفوعة، أو Postgres مجاني بيخلص بعد 30 يوم).
 - **750 ساعة في الشهر** لكل workspace، بتتشارك بين كل الخدمات المجانية. عندك
-  خدمتين API، بس بيستهلكوا وقت وهم صاحيين بس. لو Render وقف خدماتك المجانية في
+  3 خدمات API، بس بيستهلكوا وقت وهم صاحيين بس (لو فضلوا صاحيين الشهر كله
+  كانوا هياخدوا حوالي 2190 ساعة). لو Render وقف خدماتك المجانية في
   آخر الشهر، ده السبب، وبيرجع أول الشهر الجاي.
 - **الفرونت مش بيستهلك ساعات**، هو CDN.
 
@@ -285,7 +336,7 @@ git push origin v1.0.0
 | --- | --- | --- |
 | صفحة الفرونت فتحت بس مفيش بيانات وخنقة حمراء | الفرونت بيحاول يكلم API غلط، أو الـ API نايم | افتح لينك الـ API لوحده وزوّد `/health`، لو رد يبقى المشكلة في الـ `API_BASE_URL` |
 | `Failed to fetch` في console المتصفح | CORS أو لينك API غلط | اللينك الصح موجود في بادج فوق في الصفحة جنب كلمة API، قارنه بلينك الـ API الحقيقي |
-| الـ pipeline فشل عند `secret not found` | اسم الـ secret غلط أو ناقص | راجع الأسماء الأربعة في الخطوة 5 |
+| الـ pipeline فشل عند `secret not found` | اسم الـ secret غلط أو ناقص | راجع الأسماء الستة في الخطوة 5 |
 | الـ pipeline وقف عند `Gave up waiting` | الـ build لسه شغال على Render، أو الـ URL في الـ workflow مش مطابق | افتح صفحة الخدمة في Render وشوف **Deploys**، وصحح الروابط في `env:` |
 | الـ Blueprint فشل وقت الـ Apply | خطأ في `render.yaml` أو اسم خدمة محجوز | الرسالة بتقول الخدمة والسبب، ابعتلي السكرين شوت |
 | الفرونت فتح صفحة بيضاء | build الفرونت فشل أو الـ publish path غلط | في Render: الخدمة → **Logs**، شوف آخر build |
@@ -314,7 +365,7 @@ git push origin v1.0.0
 **`config.js` و `version.json`.** قبل الـ build، سكريبت
 `web/scripts/write-config.mjs` بيكتب ملفين: واحد فيه عنوان الـ API
 (`API_BASE_URL`)، والتاني فيه الكوميت (`RENDER_GIT_COMMIT`). عشان كده نفس
-الكود بيشتغل على staging وعلى production من غير ما تغيّر حرف.
+الكود بيشتغل على testing وعلى staging وعلى production من غير ما تغيّر حرف.
 
 **الـ deploy hook.** `curl -X POST "https://api.render.com/deploy/srv-xxx?key=yyy&ref=<commit>"`
 معناها: "انشر الخدمة دي من الكوميت ده بالظبط". الـ `ref` هي اللي بتخلي النشر
@@ -336,8 +387,9 @@ git push origin v1.0.0
 
 1. مشروع مقسّم Clean Architecture، وفيه اختبارات للـ use cases من غير سيرفر ولا
    قاعدة بيانات، واختبارات للـ API على HTTP حقيقي.
-2. CI/CD فيه بوابات: build واختبارات على كل pull request، staging تلقائي،
-   production بموافقة، و rollback بكوميت محدد.
+2. CI/CD فيه بوابات: build واختبارات على كل pull request، testing تلقائي من
+   `develop`، staging تلقائي من `main`، production بموافقة، و rollback بكوميت
+   محدد لأي بيئة من التلاتة.
 3. التحقق بعد النشر: مش بس "الـ pipeline قال تم"، لأ "الخدمة الشغالة بترد بالكوميت
    ده".
 
