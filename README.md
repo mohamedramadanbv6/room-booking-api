@@ -314,8 +314,8 @@ service.
 | Pull request | yes | no | no | no |
 | Push to `develop` | yes | yes, once deploys are on | no | no |
 | Push to `main` | yes | no | yes, once deploys are on | no |
-| Tag `v*` | yes | no | no | yes, after approval |
-| Manual run | yes | no | no | yes, after approval |
+| Tag `v*` | yes | no | no | yes, after approval, if the commit is on `main` |
+| Manual run | yes | no | no | only when the run is on `main`, after approval |
 
 Build and test restores, builds the whole solution with `-warnaserror`, runs both
 test suites, keeps the `.trx` results and the published API as artifacts, then
@@ -329,10 +329,14 @@ reports the same commit on the client. That last part is the difference between
 merged", and it is the same check in testing, staging and production.
 
 Production is a GitHub environment with required reviewers, so the job stops and
-waits for a person. `.github/workflows/rollback.yml` is manual: pick `testing`,
-`staging` or `production`, paste a full commit SHA, and it redeploys both
-services of that environment from that commit and verifies them. Production still
-waits for approval.
+waits for a person. Before that, a guard job (`guard-production-ref`) proves the
+commit is on `main`: a manual run started from `develop` or from a feature
+branch skips production and writes the reason to the run summary, so picking the
+wrong branch by hand cannot ship a testing build. `.github/workflows/rollback.yml`
+is manual: pick `testing`, `staging` or `production`, paste a full commit SHA,
+and it redeploys both services of that environment from that commit and verifies
+them. Production still waits for approval, and its rollback takes only a commit
+that is on `main` (the same guard).
 
 **Deploys are switched off until you configure them.** Both workflows check the
 repository variable `RENDER_DEPLOY_ENABLED`. While it is unset, the deploy jobs

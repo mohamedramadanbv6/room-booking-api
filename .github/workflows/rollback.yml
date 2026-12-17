@@ -8,6 +8,9 @@ name: rollback
 # images are rebuilt from scratch, which is why it takes about as long as a
 # normal deploy and cannot drift from what was tested.
 #
+# The production rollback is guarded: the commit you type in must be on main,
+# or the job does not run (same rule as pipeline.yml).
+#
 # Needs the same RENDER_DEPLOY_ENABLED repository variable and deploy hook
 # secrets as pipeline.yml. Until they exist, every job here is skipped.
 on:
@@ -143,9 +146,58 @@ jobs:
           echo "Still not on the requested commit. Check the Deploys page."
           exit 1
 
+  # -------------------------------------------------------------------------
+  # Guard: production only rolls back to a commit that is on main.
+  # This workflow can be dispatched from any branch and the commit is typed in
+  # by hand, so without this check a testing commit could be sent to
+  # production by mistake. The rollback job below will not start unless the
+  # commit passes this check.
+  # -------------------------------------------------------------------------
+  guard-production-rollback:
+    name: Verify rollback commit is on main
+    if: inputs.environment == 'production' && vars.RENDER_DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      allowed: ${{ steps.check.outputs.allowed }}
+    steps:
+      - name: Check out the full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check that the commit is on main
+        id: check
+        env:
+          SHA: ${{ inputs.commit_sha }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          # Only a commit that is already on main is allowed back onto
+          # production. A missing commit is treated as not allowed.
+          if git merge-base --is-ancestor "$SHA" refs/remotes/origin/main; then
+            echo "allowed=true" >> "$GITHUB_OUTPUT"
+            echo "Commit $SHA is on main - production rollback may proceed."
+          else
+            echo "allowed=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "### Production rollback skipped"
+              echo ""
+              echo "Commit \`$SHA\` is not on \`main\`, so production was not touched."
+              echo "Production only rolls back to a commit that is on main."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "Commit $SHA is not on main - production stays untouched."
+          fi
+
   rollback-production:
     name: Roll back production
-    if: inputs.environment == 'production' && vars.RENDER_DEPLOY_ENABLED == 'true'
+    needs: guard-production-rollback
+    # needs plus the guard's allowed output: a commit that is not on main never
+    # reaches production, whatever branch the run was started from.
+    if: |
+      inputs.environment == 'production' &&
+      vars.RENDER_DEPLOY_ENABLED == 'true' &&
+      needs.guard-production-rollback.result == 'success' &&
+      needs.guard-production-rollback.outputs.allowed == 'true'
     runs-on: ubuntu-latest
     # Same environment as the deploy job, so this also waits for approval.
     environment:

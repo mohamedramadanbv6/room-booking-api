@@ -6,7 +6,8 @@ name: pipeline
 #   push to develop     -> the same, then deploy testing (once deploys are switched on)
 #   push to main        -> the same, then deploy staging
 #   tag v*              -> the same, then deploy production behind the approval gate
-#   manual run          -> the same as a tag
+#   manual run          -> the same as a tag, but production only runs when the
+#                          commit is on main (guard-production-ref below)
 on:
   push:
     branches: [main, develop]
@@ -289,20 +290,69 @@ jobs:
           exit 1
 
   # -------------------------------------------------------------------------
-  # JOB 4: production. Tag or manual run only, and it stops for approval
-  # because the job is attached to the 'production' environment.
+  # JOB 4: production ref guard. Production must never ship anything that is not
+  # on main. A manual run can be started from any branch and github.ref then
+  # points at that branch, so the trigger condition alone cannot tell main from
+  # develop; a tag points at refs/tags/v... for the same reason. This job proves
+  # the commit is on main, and the deploy job below will not start unless it is.
+  # -------------------------------------------------------------------------
+  guard-production-ref:
+    name: Verify production commit is on main
+    if: |
+      vars.RENDER_DEPLOY_ENABLED == 'true' &&
+      (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    outputs:
+      allowed: ${{ steps.check.outputs.allowed }}
+    steps:
+      - name: Check out the full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check that the commit is on main
+        id: check
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          # Production only takes a commit that is already on main, which is
+          # what staging ran. Anything else is refused here instead of relying
+          # on whoever starts the run to pick the right branch.
+          if git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main; then
+            echo "allowed=true" >> "$GITHUB_OUTPUT"
+            echo "Commit $GITHUB_SHA is on main - production may deploy it."
+          else
+            echo "allowed=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "### Production deploy skipped"
+              echo ""
+              echo "Commit \`$GITHUB_SHA\` (\`$GITHUB_REF\`) is not on \`main\`, so production was not touched."
+              echo "Production only deploys a commit that is on main."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "Commit $GITHUB_SHA is not on main - production stays untouched."
+          fi
+
+  # -------------------------------------------------------------------------
+  # JOB 5: production. Tag or manual run only, it must pass the ref guard above,
+  # and it stops for approval because the job is attached to the 'production'
+  # environment.
   # -------------------------------------------------------------------------
   deploy-production:
     name: Deploy production
-    needs: [build-test, deploy-testing, deploy-staging]
+    needs: [build-test, deploy-testing, deploy-staging, guard-production-ref]
     # always() keeps this job alive when the other deploy jobs were skipped (a
     # tag push skips both, and a skipped dependency would otherwise skip this
     # job too).
+    #
+    # The guard lines are what make a manual run from another branch a no-op for
+    # production: without the guard's allowed output this job never starts.
     if: |
       always() &&
       needs.build-test.result == 'success' &&
       (needs.deploy-testing.result == 'success' || needs.deploy-testing.result == 'skipped') &&
       (needs.deploy-staging.result == 'success' || needs.deploy-staging.result == 'skipped') &&
+      needs.guard-production-ref.result == 'success' &&
+      needs.guard-production-ref.outputs.allowed == 'true' &&
       vars.RENDER_DEPLOY_ENABLED == 'true' &&
       (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
