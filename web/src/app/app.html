@@ -1,0 +1,180 @@
+<div class="page">
+  <header class="masthead">
+    <div>
+      <h1>Room Booking</h1>
+      <p class="lede">
+        Add a room, book a slot, see what is taken. The API refuses a slot that overlaps a booking
+        that already exists.
+      </p>
+    </div>
+    <dl class="meta">
+      <div>
+        <dt>API</dt>
+        <dd><code>{{ apiUrl }}</code></dd>
+      </div>
+      <div>
+        <dt>Build</dt>
+        <dd><code>{{ commit() }}</code></dd>
+      </div>
+    </dl>
+  </header>
+
+  @if (problem(); as message) {
+    <div class="banner banner-error" role="alert">
+      <span>{{ message }}</span>
+      <button type="button" class="link" (click)="dismiss()">Dismiss</button>
+    </div>
+  }
+
+  @if (notice(); as message) {
+    <div class="banner banner-ok" role="status">
+      <span>{{ message }}</span>
+      <button type="button" class="link" (click)="dismiss()">Dismiss</button>
+    </div>
+  }
+
+  <main class="grid">
+    <section class="card">
+      <h2>Rooms</h2>
+
+      @if (rooms().length === 0) {
+        <p class="empty">No rooms yet. Add the first one below.</p>
+      } @else {
+        <ul class="rooms">
+          @for (room of rooms(); track room.id) {
+            <li>
+              <span class="room-name">{{ room.name }}</span>
+              <span class="room-seats">{{ room.capacity }} seats</span>
+            </li>
+          }
+        </ul>
+      }
+
+      <form class="form" (ngSubmit)="createRoom()">
+        <h3>Add a room</h3>
+
+        <label>
+          <span>Name</span>
+          <input name="roomName" [(ngModel)]="roomForm.name" placeholder="Boardroom" autocomplete="off" required />
+        </label>
+        @if (fieldError('name'); as error) {
+          <p class="field-error">{{ error }}</p>
+        }
+
+        <label>
+          <span>Capacity</span>
+          <input name="roomCapacity" type="number" min="1" [(ngModel)]="roomForm.capacity" required />
+        </label>
+        @if (fieldError('capacity'); as error) {
+          <p class="field-error">{{ error }}</p>
+        }
+
+        <button type="submit">Add room</button>
+      </form>
+    </section>
+
+    <section class="card">
+      <h2>Book a slot</h2>
+
+      <form class="form" (ngSubmit)="createBooking()">
+        <label>
+          <span>Room</span>
+          <select name="roomId" [(ngModel)]="bookingForm.roomId" required>
+            <option [ngValue]="null" disabled>Choose a room</option>
+            @for (room of rooms(); track room.id) {
+              <option [ngValue]="room.id">{{ room.name }}</option>
+            }
+          </select>
+        </label>
+        @if (fieldError('roomId'); as error) {
+          <p class="field-error">{{ error }}</p>
+        }
+
+        <label>
+          <span>Title</span>
+          <input name="title" [(ngModel)]="bookingForm.title" placeholder="Sprint planning" autocomplete="off" required />
+        </label>
+        @if (fieldError('title'); as error) {
+          <p class="field-error">{{ error }}</p>
+        }
+
+        <label>
+          <span>Organizer</span>
+          <input name="organizer" [(ngModel)]="bookingForm.organizer" placeholder="mohamed" autocomplete="off" required />
+        </label>
+        @if (fieldError('organizer'); as error) {
+          <p class="field-error">{{ error }}</p>
+        }
+
+        <div class="row">
+          <label>
+            <span>From</span>
+            <input name="startsAt" type="datetime-local" [(ngModel)]="bookingForm.startsAt" required />
+          </label>
+          <label>
+            <span>To</span>
+            <input name="endsAt" type="datetime-local" [(ngModel)]="bookingForm.endsAt" required />
+          </label>
+        </div>
+        @if (fieldError('startsAt'); as error) {
+          <p class="field-error">{{ error }}</p>
+        }
+        @if (fieldError('endsAt'); as error) {
+          <p class="field-error">{{ error }}</p>
+        }
+
+        <button type="submit">Book the room</button>
+      </form>
+    </section>
+  </main>
+
+  <section class="card">
+    <div class="card-head">
+      <h2>Bookings</h2>
+      <button type="button" class="ghost" (click)="refresh()" [disabled]="loading()">
+        {{ loading() ? 'Loading...' : 'Refresh' }}
+      </button>
+    </div>
+
+    @if (bookings().length === 0) {
+      <p class="empty">Nothing booked yet.</p>
+    } @else {
+      <div class="table-scroll">
+        <table>
+          <thead>
+            <tr>
+              <th>Room</th>
+              <th>Title</th>
+              <th>Organizer</th>
+              <th>From</th>
+              <th>To</th>
+              <th><span class="visually-hidden">Actions</span></th>
+            </tr>
+          </thead>
+          <tbody>
+            @for (booking of bookings(); track booking.id) {
+              <tr>
+                <td>{{ booking.roomName }}</td>
+                <td>{{ booking.title }}</td>
+                <td>{{ booking.organizer }}</td>
+                <td>{{ booking.startsAt | date: 'EEE d MMM, HH:mm' }}</td>
+                <td>{{ booking.endsAt | date: 'EEE d MMM, HH:mm' }}</td>
+                <td class="actions">
+                  <button type="button" class="ghost" (click)="cancel(booking)">Cancel</button>
+                </td>
+              </tr>
+            }
+          </tbody>
+        </table>
+      </div>
+      <p class="hint">Times are shown in your own timezone. The API stores UTC.</p>
+    }
+  </section>
+
+  <footer>
+    <p>
+      .NET 10 API in Clean Architecture layers, Angular client, both deployed from GitHub Actions to
+      Render.
+    </p>
+  </footer>
+</div>

@@ -1,0 +1,32 @@
+:root {
+  --ink: #1b1d22;
+  --ink-soft: #5b616e;
+  --line: #e3e5ea;
+  --line-strong: #c9ccd4;
+  --surface: #ffffff;
+  --chip: #f1f2f5;
+  --accent: #2f5bd7;
+  --accent-strong: #2449b3;
+  --focus: #9db3f5;
+  --shadow: 0 1px 2px rgb(16 24 40 / 6%), 0 8px 24px rgb(16 24 40 / 5%);
+  --mono: ui-monospace, 'SFMono-Regular', 'Cascadia Code', Menlo, Consolas, monospace;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  min-height: 100vh;
+  background: #f6f7f9;
+  color: var(--ink);
+  font-family: system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}

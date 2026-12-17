@@ -1,0 +1,134 @@
+name: rollback
+
+# Manual only. You pick the environment and the commit, and the production
+# environment still requires your approval before it runs.
+#
+# A rollback here is the same mechanism as a deploy: Render redeploys a commit
+# it already has, and the pipeline proves the live service is running it. No
+# images are rebuilt from scratch, which is why it takes about as long as a
+# normal deploy and cannot drift from what was tested.
+#
+# Needs the same RENDER_DEPLOY_ENABLED repository variable and deploy hook
+# secrets as pipeline.yml. Until they exist, both jobs are skipped.
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Which environment to roll back"
+        type: choice
+        options: [staging, production]
+        required: true
+      commit_sha:
+        description: "Full 40-character commit SHA to redeploy"
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  rollback-staging:
+    name: Roll back staging
+    if: inputs.environment == 'staging' && vars.RENDER_DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: staging
+      url: https://roombooking-web-staging.onrender.com
+    steps:
+      - name: Check that the commit exists
+        env:
+          SHA: ${{ inputs.commit_sha }}
+        run: |
+          set -euo pipefail
+          # Works for a public repo. For a private repo, add a token (see notes).
+          curl -sS -f "https://api.github.com/repos/${GITHUB_REPOSITORY}/commits/${SHA}" > /dev/null
+          echo "Commit $SHA exists in this repository."
+
+      - name: Redeploy the API from that commit
+        env:
+          API_HOOK: ${{ secrets.RENDER_STAGING_API_HOOK }}
+          SHA: ${{ inputs.commit_sha }}
+        run: |
+          set -euo pipefail
+          curl -sS -f -X POST "${API_HOOK}&ref=${SHA}"; echo
+
+      - name: Redeploy the client from that commit
+        env:
+          WEB_HOOK: ${{ secrets.RENDER_STAGING_WEB_HOOK }}
+          SHA: ${{ inputs.commit_sha }}
+        run: |
+          set -euo pipefail
+          curl -sS -f -X POST "${WEB_HOOK}&ref=${SHA}"; echo
+
+      - name: Verify what is live
+        env:
+          API_URL: https://roombooking-api-staging.onrender.com
+          WEB_URL: https://roombooking-web-staging.onrender.com
+          SHA: ${{ inputs.commit_sha }}
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 40); do
+            api=$(curl -sS --max-time 90 "$API_URL/version" | jq -r '.commit' || true)
+            web=$(curl -sS --max-time 30 "$WEB_URL/version.json" | jq -r '.commit' || true)
+            if [ "$api" = "$SHA" ] && [ "$web" = "$SHA" ]; then
+              echo "Staging is back on $SHA"
+              exit 0
+            fi
+            echo "attempt $i: api=${api:-nothing} web=${web:-nothing}"
+            sleep 20
+          done
+          echo "Still not on the requested commit. Check the Deploys page."
+          exit 1
+
+  rollback-production:
+    name: Roll back production
+    if: inputs.environment == 'production' && vars.RENDER_DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    # Same environment as the deploy job, so this also waits for approval.
+    environment:
+      name: production
+      url: https://roombooking-web-production.onrender.com
+    steps:
+      - name: Check that the commit exists
+        env:
+          SHA: ${{ inputs.commit_sha }}
+        run: |
+          set -euo pipefail
+          curl -sS -f "https://api.github.com/repos/${GITHUB_REPOSITORY}/commits/${SHA}" > /dev/null
+          echo "Commit $SHA exists in this repository."
+
+      - name: Redeploy the API from that commit
+        env:
+          API_HOOK: ${{ secrets.RENDER_PROD_API_HOOK }}
+          SHA: ${{ inputs.commit_sha }}
+        run: |
+          set -euo pipefail
+          curl -sS -f -X POST "${API_HOOK}&ref=${SHA}"; echo
+
+      - name: Redeploy the client from that commit
+        env:
+          WEB_HOOK: ${{ secrets.RENDER_PROD_WEB_HOOK }}
+          SHA: ${{ inputs.commit_sha }}
+        run: |
+          set -euo pipefail
+          curl -sS -f -X POST "${WEB_HOOK}&ref=${SHA}"; echo
+
+      - name: Verify what is live
+        env:
+          API_URL: https://roombooking-api-production.onrender.com
+          WEB_URL: https://roombooking-web-production.onrender.com
+          SHA: ${{ inputs.commit_sha }}
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 40); do
+            api=$(curl -sS --max-time 90 "$API_URL/version" | jq -r '.commit' || true)
+            web=$(curl -sS --max-time 30 "$WEB_URL/version.json" | jq -r '.commit' || true)
+            if [ "$api" = "$SHA" ] && [ "$web" = "$SHA" ]; then
+              echo "Production is back on $SHA"
+              exit 0
+            fi
+            echo "attempt $i: api=${api:-nothing} web=${web:-nothing}"
+            sleep 20
+          done
+          echo "Still not on the requested commit. Check the Deploys page."
+          exit 1
