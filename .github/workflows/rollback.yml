@@ -9,14 +9,14 @@ name: rollback
 # normal deploy and cannot drift from what was tested.
 #
 # Needs the same RENDER_DEPLOY_ENABLED repository variable and deploy hook
-# secrets as pipeline.yml. Until they exist, both jobs are skipped.
+# secrets as pipeline.yml. Until they exist, every job here is skipped.
 on:
   workflow_dispatch:
     inputs:
       environment:
         description: "Which environment to roll back"
         type: choice
-        options: [staging, production]
+        options: [testing, staging, production]
         required: true
       commit_sha:
         description: "Full 40-character commit SHA to redeploy"
@@ -26,14 +26,77 @@ on:
 permissions:
   contents: read
 
+# The six hostnames, from the service names in render.yaml. If Render renames a
+# service because the name is taken, change the line here (and in pipeline.yml).
+env:
+  API_TESTING_URL: "https://roombooking-api-testing.onrender.com"
+  WEB_TESTING_URL: "https://roombooking-web-testing.onrender.com"
+  API_STAGING_URL: "https://roombooking-api-staging.onrender.com"
+  WEB_STAGING_URL: "https://roombooking-web-staging.onrender.com"
+  API_PRODUCTION_URL: "https://roombooking-api-production.onrender.com"
+  WEB_PRODUCTION_URL: "https://roombooking-web-production.onrender.com"
+
 jobs:
+  rollback-testing:
+    name: Roll back testing
+    if: inputs.environment == 'testing' && vars.RENDER_DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: testing
+      url: ${{ env.WEB_TESTING_URL }}
+    steps:
+      - name: Check that the commit exists
+        env:
+          SHA: ${{ inputs.commit_sha }}
+        run: |
+          set -euo pipefail
+          # Works for a public repo. For a private repo, add a token (see notes).
+          curl -sS -f "https://api.github.com/repos/${GITHUB_REPOSITORY}/commits/${SHA}" > /dev/null
+          echo "Commit $SHA exists in this repository."
+
+      - name: Redeploy the API from that commit
+        env:
+          API_HOOK: ${{ secrets.RENDER_TESTING_API_HOOK }}
+          SHA: ${{ inputs.commit_sha }}
+        run: |
+          set -euo pipefail
+          curl -sS -f -X POST "${API_HOOK}&ref=${SHA}"; echo
+
+      - name: Redeploy the client from that commit
+        env:
+          WEB_HOOK: ${{ secrets.RENDER_TESTING_WEB_HOOK }}
+          SHA: ${{ inputs.commit_sha }}
+        run: |
+          set -euo pipefail
+          curl -sS -f -X POST "${WEB_HOOK}&ref=${SHA}"; echo
+
+      - name: Verify what is live
+        env:
+          API_URL: ${{ env.API_TESTING_URL }}
+          WEB_URL: ${{ env.WEB_TESTING_URL }}
+          SHA: ${{ inputs.commit_sha }}
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 40); do
+            api=$(curl -sS --max-time 90 "$API_URL/version" | jq -r '.commit' || true)
+            web=$(curl -sS --max-time 30 "$WEB_URL/version.json" | jq -r '.commit' || true)
+            if [ "$api" = "$SHA" ] && [ "$web" = "$SHA" ]; then
+              echo "Testing is back on $SHA"
+              exit 0
+            fi
+            echo "attempt $i: api=${api:-nothing} web=${web:-nothing}"
+            sleep 20
+          done
+          echo "Still not on the requested commit. Check the Deploys page."
+          exit 1
+
   rollback-staging:
     name: Roll back staging
     if: inputs.environment == 'staging' && vars.RENDER_DEPLOY_ENABLED == 'true'
     runs-on: ubuntu-latest
     environment:
       name: staging
-      url: https://roombooking-web-staging.onrender.com
+      url: ${{ env.WEB_STAGING_URL }}
     steps:
       - name: Check that the commit exists
         env:
@@ -62,8 +125,8 @@ jobs:
 
       - name: Verify what is live
         env:
-          API_URL: https://roombooking-api-staging.onrender.com
-          WEB_URL: https://roombooking-web-staging.onrender.com
+          API_URL: ${{ env.API_STAGING_URL }}
+          WEB_URL: ${{ env.WEB_STAGING_URL }}
           SHA: ${{ inputs.commit_sha }}
         run: |
           set -euo pipefail
@@ -87,7 +150,7 @@ jobs:
     # Same environment as the deploy job, so this also waits for approval.
     environment:
       name: production
-      url: https://roombooking-web-production.onrender.com
+      url: ${{ env.WEB_PRODUCTION_URL }}
     steps:
       - name: Check that the commit exists
         env:
@@ -115,8 +178,8 @@ jobs:
 
       - name: Verify what is live
         env:
-          API_URL: https://roombooking-api-production.onrender.com
-          WEB_URL: https://roombooking-web-production.onrender.com
+          API_URL: ${{ env.API_PRODUCTION_URL }}
+          WEB_URL: ${{ env.WEB_PRODUCTION_URL }}
           SHA: ${{ inputs.commit_sha }}
         run: |
           set -euo pipefail
