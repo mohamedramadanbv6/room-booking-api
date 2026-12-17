@@ -1,0 +1,280 @@
+name: pipeline
+
+# Trigger map (this is the whole "when does it run" story):
+#   pull request        -> build, test the use cases, test the API, build the Angular client
+#   push to main        -> the same, then deploy staging (once deploys are switched on)
+#   tag v*              -> the same, then deploy production behind the approval gate
+#   manual run          -> the same as a tag
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+# The workflow only needs to read the repo. Nothing here writes to GitHub.
+permissions:
+  contents: read
+
+# Two runs on the same branch queue instead of racing each other.
+concurrency:
+  group: pipeline-${{ github.ref }}
+  cancel-in-progress: false
+
+# ---------------------------------------------------------------------------
+# Everything below that is specific to this repository is in this block.
+#
+# Deploys stay switched off until you set the repository variable
+# RENDER_DEPLOY_ENABLED to true and add the four Render deploy hook secrets.
+# Until then the deploy jobs are skipped and a push to main still goes green,
+# instead of failing on a secret that does not exist yet.
+#
+# The four URLs are only used to prove that a deploy actually went live: the
+# pipeline asks the service which commit it is running and waits for the answer
+# to be the commit it just pushed. Change them to the URLs Render shows you.
+# ---------------------------------------------------------------------------
+env:
+  DOTNET_VERSION: "10.0.x"
+  NODE_VERSION: "22"
+  SOLUTION: "RoomBooking.slnx"
+  APPLICATION_TESTS: "tests/RoomBooking.Application.Tests/RoomBooking.Application.Tests.csproj"
+  API_TESTS: "tests/RoomBooking.Api.Tests/RoomBooking.Api.Tests.csproj"
+  API_PROJECT: "src/RoomBooking.Api/RoomBooking.Api.csproj"
+  API_STAGING_URL: "https://roombooking-api-staging.onrender.com"
+  WEB_STAGING_URL: "https://roombooking-web-staging.onrender.com"
+  API_PRODUCTION_URL: "https://roombooking-api-production.onrender.com"
+  WEB_PRODUCTION_URL: "https://roombooking-web-production.onrender.com"
+
+jobs:
+  # -------------------------------------------------------------------------
+  # JOB 1: build everything and run both test suites. No deploy, no secrets.
+  # -------------------------------------------------------------------------
+  build-test:
+    name: Build and test
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out the commit
+        uses: actions/checkout@v4
+
+      - name: Note the commit under test
+        run: |
+          {
+            echo "### Pipeline"
+            echo ""
+            echo "- Commit: \`$GITHUB_SHA\`"
+            echo "- Ref: \`$GITHUB_REF\`"
+            echo "- Trigger: \`${{ github.event_name }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Install .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+
+      - name: Restore
+        run: dotnet restore "$SOLUTION"
+
+      - name: Build
+        # -warnaserror: a warning stops the build, on purpose. See Part 2 of the README.
+        run: dotnet build "$SOLUTION" -c Release --no-restore -warnaserror
+
+      - name: Test the use cases
+        # No HTTP, no database: these are the rules on their own.
+        run: |
+          dotnet test "$APPLICATION_TESTS" -c Release --no-build \
+            --logger "trx;LogFileName=application-tests.trx" \
+            --results-directory TestResults
+
+      - name: Test the API over HTTP
+        # The real API hosted in memory, against a throwaway SQLite file.
+        run: |
+          dotnet test "$API_TESTS" -c Release --no-build \
+            --logger "trx;LogFileName=api-tests.trx" \
+            --results-directory TestResults
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results
+          path: TestResults
+          if-no-files-found: ignore
+
+      - name: Publish the API
+        run: dotnet publish "$API_PROJECT" -c Release --no-build -o artifacts/api
+
+      - name: Upload the published API
+        uses: actions/upload-artifact@v4
+        with:
+          name: api-publish
+          path: artifacts/api
+          retention-days: 7
+
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Test the Angular client
+        working-directory: web
+        run: |
+          npm ci
+          npm test -- --watch=false
+
+      - name: Build the Angular client
+        # If the client does not compile, the pull request fails here and not on
+        # Render ten minutes later.
+        working-directory: web
+        run: npm run build
+
+  # -------------------------------------------------------------------------
+  # JOB 2: staging. Automatic, every merge to main, once deploys are switched on.
+  # -------------------------------------------------------------------------
+  deploy-staging:
+    name: Deploy staging
+    needs: build-test
+    if: |
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/main' &&
+      vars.RENDER_DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+
+    environment:
+      name: staging
+      url: https://roombooking-web-staging.onrender.com
+
+    steps:
+      - name: Trigger the staging API deploy
+        env:
+          HOOK: ${{ secrets.RENDER_STAGING_API_HOOK }}
+        run: |
+          set -euo pipefail
+          echo "Deploying $GITHUB_SHA to the staging API"
+          curl -sS -f -X POST "${HOOK}&ref=${GITHUB_SHA}"
+          echo
+
+      - name: Trigger the staging client deploy
+        env:
+          HOOK: ${{ secrets.RENDER_STAGING_WEB_HOOK }}
+        run: |
+          set -euo pipefail
+          echo "Deploying $GITHUB_SHA to the staging client"
+          curl -sS -f -X POST "${HOOK}&ref=${GITHUB_SHA}"
+          echo
+
+      - name: Wait until the staging API serves this commit
+        env:
+          API_URL: https://roombooking-api-staging.onrender.com
+        run: |
+          set -euo pipefail
+          # A free instance that went to sleep takes about a minute to wake up,
+          # so each request is allowed 90 seconds and the loop 40 tries.
+          for i in $(seq 1 40); do
+            live=$(curl -sS --max-time 90 "$API_URL/version" | jq -r '.commit' || true)
+            if [ "$live" = "$GITHUB_SHA" ]; then
+              echo "Staging API is serving $live"
+              exit 0
+            fi
+            echo "attempt $i: serving ${live:-nothing yet}"
+            sleep 20
+          done
+          echo "Gave up waiting. The build may still be running - check the"
+          echo "Deploys page of the service in Render before assuming failure."
+          exit 1
+
+      - name: Wait until the staging client serves this commit
+        env:
+          WEB_URL: https://roombooking-web-staging.onrender.com
+        run: |
+          set -euo pipefail
+          # version.json is written at build time from RENDER_GIT_COMMIT, so the
+          # client can prove which commit it was built from just like the API.
+          for i in $(seq 1 40); do
+            live=$(curl -sS --max-time 30 "$WEB_URL/version.json" | jq -r '.commit' || true)
+            if [ "$live" = "$GITHUB_SHA" ]; then
+              echo "Staging client is serving $live"
+              exit 0
+            fi
+            echo "attempt $i: serving ${live:-nothing yet}"
+            sleep 15
+          done
+          echo "Gave up waiting. Check the Deploys page of the static site."
+          exit 1
+
+  # -------------------------------------------------------------------------
+  # JOB 3: production. Tag or manual run only, and it stops for approval
+  # because the job is attached to the 'production' environment.
+  # -------------------------------------------------------------------------
+  deploy-production:
+    name: Deploy production
+    needs: [build-test, deploy-staging]
+    # always() keeps this job alive when deploy-staging was skipped (a tag push
+    # skips it, and a skipped dependency would otherwise skip this job too).
+    if: |
+      always() &&
+      needs.build-test.result == 'success' &&
+      (needs.deploy-staging.result == 'success' || needs.deploy-staging.result == 'skipped') &&
+      vars.RENDER_DEPLOY_ENABLED == 'true' &&
+      (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+
+    environment:
+      name: production
+      url: https://roombooking-web-production.onrender.com
+
+    steps:
+      - name: Trigger the production API deploy
+        env:
+          HOOK: ${{ secrets.RENDER_PROD_API_HOOK }}
+        run: |
+          set -euo pipefail
+          echo "Deploying $GITHUB_SHA to the production API"
+          curl -sS -f -X POST "${HOOK}&ref=${GITHUB_SHA}"
+          echo
+
+      - name: Trigger the production client deploy
+        env:
+          HOOK: ${{ secrets.RENDER_PROD_WEB_HOOK }}
+        run: |
+          set -euo pipefail
+          echo "Deploying $GITHUB_SHA to the production client"
+          curl -sS -f -X POST "${HOOK}&ref=${GITHUB_SHA}"
+          echo
+
+      - name: Wait until the production API serves this commit
+        env:
+          API_URL: https://roombooking-api-production.onrender.com
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 40); do
+            live=$(curl -sS --max-time 90 "$API_URL/version" | jq -r '.commit' || true)
+            if [ "$live" = "$GITHUB_SHA" ]; then
+              echo "Production API is serving $live"
+              exit 0
+            fi
+            echo "attempt $i: serving ${live:-nothing yet}"
+            sleep 20
+          done
+          echo "Gave up waiting. Check the Render Deploys page before rolling back."
+          exit 1
+
+      - name: Wait until the production client serves this commit
+        env:
+          WEB_URL: https://roombooking-web-production.onrender.com
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 40); do
+            live=$(curl -sS --max-time 30 "$WEB_URL/version.json" | jq -r '.commit' || true)
+            if [ "$live" = "$GITHUB_SHA" ]; then
+              echo "Production client is serving $live"
+              exit 0
+            fi
+            echo "attempt $i: serving ${live:-nothing yet}"
+            sleep 15
+          done
+          echo "Gave up waiting. Check the Deploys page of the static site."
+          exit 1
